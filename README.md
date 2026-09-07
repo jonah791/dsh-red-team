@@ -10,6 +10,12 @@
 -->
 # dsh-red-team
 
+
+<p align="center">
+  <a href="https://github.com/jonah791/dsh-red-team"><img src="https://img.shields.io/badge/version-0.1.1-blue" alt="version"></a>
+  <img src="https://img.shields.io/badge/License-MIT-green" alt="license">
+  <img src="https://img.shields.io/badge/TypeScript-3178C6" alt="TypeScript">
+</p>
 红队渗透辅助插件——**爱丽丝的攻击之手**。按 PTES 流程（侦察→枚举→利用辅助→报告），每个工具带**仅限授权测试**边界声明。用于主人自有/授权/靶场环境。
 
 ## 工具面（8 工具）
