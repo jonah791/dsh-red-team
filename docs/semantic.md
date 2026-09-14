@@ -113,15 +113,21 @@ cordis 组合(.dsh/profiles/web/cordis.patch.yml)
 | A8 | CVE 按 CVSS 降序 + exploit 标注 | `red_cve_match software="openssl" version="1.0.2"` → 结果 CVSS 单调不增，含 `⚠有exploit参考` 行 | 待验收 |
 | A9 | 无持久化副作用 | 连续两次同参调用返回等价结果；插件目录无新增文件 | 待验收 |
 | A10 | 线上跑的是当前构建 | `(Get-Item lib/index.js).LastWriteTime = 2026-08-23T12:40:56` 晚于 `src/index.ts`（12:39:21），早于 web 进程启动（2026-09-14 10:05:47） | 已实测（2026-09-14） |
+| A11 | 回归能力存在且绿 | `npm test`（= `node --test "tests/*.test.mjs"`，跑 `lib/` 产物，**零网络/零目标交互**）→ **20 pass / 0 fail** | ✅ 2026-09-14 |
+| A12 | 三张内置表结构不变量 | `tests/pure.test.mjs`：框架特征 19 条且正则**全部大小写不敏感**；安全头 7 项 present+missing 恒等于 7；字典含 `.git/HEAD`/`.env` | ✅ 2026-09-14 |
+| A13 | 脏数据保守返回 | 非数组/缺 `name_value`/空白行/超长名（≥100）→ 安全跳过；NVD 空响应/缺 metrics → `cvss:null, severity:'UNKNOWN'` 不抛错 | ✅ 2026-09-14 |
+| A14 | **同源过滤名副其实**（真缺陷修复） | 修复前 `extractLinks` 用 `href.startsWith(origin)` ⇒ `https://a.com:8443/x` 与 `https://a.com.evil.com/x` 被误判同源；修复后按 `URL.origin` 精确比较 | ✅ 2026-09-14 |
+| A15 | crt.sh 名单清洗语义（apex 不算子域） | `*.Example.com` 去 `*.` 后是 apex ⇒ 被丢弃；`endsWith('.example.com')` 带点判定 | ✅ 2026-09-14 |
 
 **生效判据**：① `pnpm build`（`tsc -p tsconfig.json`）后 `lib/*.js` mtime 必须晚于对应 `src/*.ts`；② web 进程启动时间必须晚于 `lib/index.js` mtime（旧实例跑旧代码 = 未生效）；③ 行为判据：`red_*` 出现在工具面且启动日志打印「8 工具」。
 **回退**：① 源码级——`git -C self-plugins/dsh-red-team revert <commit>`（当前 HEAD `d5efd7f`）后重新 build + `preflight_check` + `daemon_restart`；② 配置级——`plugin_stop dsh-red-team` 或从 `cordis.patch.yml` 移除 `agent-red-team` 行 → 哨兵重启（本插件无状态，停用即完全退出，无残留）；③ 应急——把 `Config.enabled` 置 `false`（工具仍注册，仅日志分支变化，**不作为真正的停用手段**）。
 
 ## 8 · 与实现的关系
 
-- **主实现与模块职责**：`src/index.ts`（装配 + 8 工具 + 内联 `render`）；`src/enum.ts` = 子域枚举（crt.sh）/目录枚举（63 条字典、并发 10）/链接爬取（同源去重）；`src/finger.ts` = 技术栈指纹（19 特征）/banner（TCP + `HEAD / HTTP/1.0` 探测串）/安全头（7 项）/敏感路径（17 条）/CVE（NVD 2.0）。
+- **主实现与模块职责**：`src/index.ts`（装配 + 8 工具 + 内联 `render`）；`src/pure.ts`（**纯层，零 IO**：`FRAMEWORK_MARKS`/`matchFrameworks`、`SEC_HEADERS`/`splitSecurityHeaders`、`SENSITIVE_PATHS`/`classifySensitivePath`、`DIR_DICT`/`buildDirPaths`/`isInterestingStatus`、`extractTitle`/`extractLinks`、`parseCrtShNames`、`mapCves`——2026-09-14 从 enum/finger 抽出，仅搬家）；`src/enum.ts` = 子域枚举（crt.sh）/目录枚举（63 条字典、并发 10）/链接爬取（同源去重）；`src/finger.ts` = 技术栈指纹（19 特征）/banner（TCP + `HEAD / HTTP/1.0` 探测串）/安全头（7 项）/敏感路径（17 条）/CVE（NVD 2.0）。
+- **测试**：`tests/pure.test.mjs`（20 用例，离线跑 `lib/` 产物，**不对任何目标发起请求**）。
 - **同语义副本**：无（无跨仓平行语义）。
-- **未实现/未验证**：**本仓库无 `scripts/` 与 `tests/`**——§7 除 A1/A10 外均为源码推证，**无自动化回归**；`red_dir_brute` 的 `size` 取自 `content-length` 响应头，无该头（分块传输）时恒显示 `0 B`（语义上「大小未知」被渲染成「0」）。
+- **未实现/未验证**：~~**本仓库无 `scripts/` 与 `tests/`**——§7 除 A1/A10 外均为源码推证，**无自动化回归**~~ **已补（2026-09-14）**：判定层已可离线回归（A11–A15）；A2–A9 属**真实目标交互**，仍需在授权靶场验收；`red_dir_brute` 的 `size` 取自 `content-length` 响应头，无该头（分块传输）时恒显示 `0 B`（语义上「大小未知」被渲染成「0」）。
 
 ## 9 · 实践修订记录
 
@@ -131,10 +137,19 @@ cordis 组合(.dsh/profiles/web/cordis.patch.yml)
   - 语义**被修正**：README 写「内置 **70+** 字典」「**20** 框架特征」——与源码不符（分别 **63** 与 **19**），本文以源码为准（见 §10 U1）。
   - 教训（回写技能 `semantic-doc-first`）：README 的**数量型声明**是最易漂移的语义，任何「N 个/N 条」都必须能被一次计数命令证伪——写不出计数命令的数量声明不该写。
 
+- **2026-09-14 可维护性补课（批次 W3）：判定层抽纯 + 20 测试 + 修同源过滤缺陷**
+  - 语义**被确认**：`classifySensitivePath` 的**顺序覆盖**语义（多条命中时最后一条胜出）；`dirBrute` 的存在判据是「非 404 且非 0」；`mapCves` 的 CVSS v3.1 优先/回落 v2、缺失记 0 参与排序。
+  - 语义**被补充**：新增 `src/pure.ts`（7 组判定函数 + 3 张内置表导出），`enum.ts`/`finger.ts` 只留 fetch/TCP IO；表从此**可被外部计数证伪**（A12）。
+  - 语义**被修正（真缺陷，先证伪后修）**：`extractLinks` 的「同源过滤」用 `href.startsWith(base.origin)` 做**字符串前缀**比较 ⇒ `https://a.com:8443/x` 与 `https://a.com.evil.com/x` 都被当成同源收录——「同源」名不副实（对红队结论是**噪音/误导**，不是 SSRF，因为爬虫只请求入口 URL）。修法：改用 `URL.origin` 精确比较。
+  - 语义**被修正（预期写错，不是代码错）**：`parseCrtShNames` 的 `*.Example.com` 去 `*.` 后得到 **apex**，而判定是 `endsWith('.example.com')`（带点）⇒ apex 不入列。按真实语义（子域枚举不该含 apex）改写测试预期并加注释。
+  - 教训：**「A 与 B 同源」这类断言必须点名比较方式**——写「同源过滤」四个字时，实现在做前缀匹配，两处语义差了一个 `:8443` 和一个 `.evil.com`；判定函数的注释必须写清比较算子，而不是写结论词。
+
 ## 10 · 未决问题
 
 - **U1 README 计数漂移**：README「70+ 字典 / 20 框架特征」vs 源码 63 / 19。倾向：改 README 为 63/19（**需主人裁定**：README 属交付物，本任务禁改源码/README）。
 - **U2 「跳过」与「不存在」不可区分**：`dirBrute`/`probeSensitivePaths` 对超时/网络错误静默跳过，输出与「探测过且不存在」同形——对红队结论是**假阴性风险**。倾向：结果里加 `errors: n` 计数字段（需改代码）。
 - **U3 与 `dsh-search-pro/src/deep.ts:enumSubdomains` 的双实现**：search-pro 有 certspotter 兜底、red-team 无 → 同一目标两边可能给出不同子域集合。倾向：red-team 只保留「攻击面视角」，子域枚举统一指向 search-pro（需裁定，涉跨插件契约）。
 - **U4 无自动化回归**：本仓库无 `scripts/`/`tests/`。倾向：按技能 `dsh-plugin-testability` 把「输入校验 + 存在判据 + 敏感路径 note 判定 + CVE 排序」抽成纯函数并配 `node --test` 单测。
+  → **已闭环（2026-09-14）**：`src/pure.ts` + `tests/pure.test.mjs`（20 用例）；A11–A15 全绿。「输入校验」部分在 `index.ts` 的内联 `render`/参数校验里，仍需后续抽离（见 U6）。
+- **U6 `index.ts` 的参数校验仍不可测**（本次新增登记）：8 个工具的入参校验（host/url/word 格式、必填项）写在 `execute` 里，属可抽纯函数的部分。倾向：抽 `src/validate.ts` 并在 offline 测试里断言「非法 host / 空 wordlist / 非 http URL」被拒；优先级低于真实目标验收。
 - **U5 授权校验缺位**：本插件无目标白名单（能力 ≠ 沙箱）。倾向：**不加**技术门禁（会被绕过，属伪安全），改为文档+调用者硬约束（本文 §5）；若主人要求，可加「目标必须在 `config.allowHosts` 内」的**显式**白名单开关（默认关闭）。
