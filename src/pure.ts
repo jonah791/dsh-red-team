@@ -11,7 +11,13 @@
  *   1. 一切清洗/判定对脏数据**保守返回**（跳过/空数组），绝不抛错
  *   2. 目录字典与敏感路径清单**只读且不可被调用方改写**（每次返回新数组）
  *   3. CVE 归一按 CVSS 降序、缺失 CVSS 记 0；严重度缺失记 `UNKNOWN`
+ *
+ * 2026-09-14 S4 证据层：两个「过滤」函数各有一个 `*Detailed` 变体，额外返回 `stats`
+ * （`raw/kept/dropped/reasons` = **原始条数 / 过滤依据 / 过滤后条数**），供轨迹落盘；
+ * 原名函数是它们的薄委托（行为逐字一致）。`TraceStats` 是**类型导入**，不引入任何 IO。
  */
+
+import type { TraceStats } from './trace.js'
 
 // ═══════════════ 指纹 ═══════════════
 
@@ -133,45 +139,114 @@ export interface LinkResult {
  * 「同源过滤」名不副实。现按 URL `origin` 精确比较（只返回被过滤掉的那部分差异）。
  */
 export function extractLinks(html: string, targetUrl: string, maxLinks: number): LinkResult[] {
+  return extractLinksDetailed(html, targetUrl, maxLinks).links
+}
+
+/**
+ * 同上，但把**过滤依据**一并带出（2026-09-14 S4 证据层）：`stats.reasons` 的键是可 grep 的
+ * 丢弃原因——`scheme`（javascript:/#/data:）｜`off-origin`（异源，含此前误判为同源的前缀型）｜
+ * `duplicate`（重复 URL）｜`invalid-url`（解析失败）｜`over-limit`（超 maxLinks 截断）。
+ * `extractLinks` 是本函数的薄委托（行为逐字一致，仅返回值取 `.links`）。
+ */
+export function extractLinksDetailed(
+  html: string,
+  targetUrl: string,
+  maxLinks: number,
+): { links: LinkResult[]; stats: TraceStats } {
   const base = new URL(targetUrl)
   const links: LinkResult[] = []
   const seen = new Set<string>()
+  const reasons: Record<string, number> = {}
+  const drop = (why: string) => { reasons[why] = (reasons[why] ?? 0) + 1 }
+  let raw = 0
   const collect = (attr: string, source: LinkResult['source']) => {
     const re = new RegExp(`${attr}=["']([^"'\\s>]+)["']`, 'gi')
     let m: RegExpExecArray | null
     while ((m = re.exec(html)) !== null) {
-      const raw = m[1] ?? ''
-      if (!raw || raw.startsWith('javascript:') || raw.startsWith('#') || raw.startsWith('data:')) continue
+      raw++
+      const rawUrl = m[1] ?? ''
+      if (!rawUrl || rawUrl.startsWith('javascript:') || rawUrl.startsWith('#') || rawUrl.startsWith('data:')) {
+        drop('scheme')
+        continue
+      }
       try {
-        const parsed = new URL(raw, base)
-        if (parsed.origin !== base.origin) continue
+        const parsed = new URL(rawUrl, base)
+        if (parsed.origin !== base.origin) {
+          drop('off-origin')
+          continue
+        }
         const u = parsed.href
         if (!seen.has(u)) {
           seen.add(u)
           links.push({ url: u, source })
+        } else {
+          drop('duplicate')
         }
-      } catch { /* 跳过非法 URL */ }
+      } catch { drop('invalid-url') /* 跳过非法 URL */ }
     }
   }
   collect('href', 'href')
   collect('src', 'src')
   collect('action', 'action')
-  return links.slice(0, maxLinks)
+  const kept = links.slice(0, maxLinks)
+  if (links.length > kept.length) reasons['over-limit'] = links.length - kept.length
+  return {
+    links: kept,
+    stats: {
+      raw,
+      kept: kept.length,
+      dropped: raw - kept.length,
+      ...(Object.keys(reasons).length > 0 ? { reasons } : {}),
+    },
+  }
 }
 
 // ═══════════════ 子域名（crt.sh） ═══════════════
 
 /** crt.sh 名单清洗：拆行、去 `*.`、小写、只留目标域子域、去重、排序、截断 */
 export function parseCrtShNames(data: unknown, domain: string, limit: number): string[] {
+  return parseCrtShNamesDetailed(data, domain, limit).names
+}
+
+/**
+ * 同上，但把**过滤依据**一并带出（2026-09-14 S4 证据层）：`reasons` 键为
+ * `not-subdomain`（不属于目标域）｜`too-long`（长度 ≥ 100）｜`duplicate`（重复名）｜`over-limit`（截断）。
+ * `parseCrtShNames` 是本函数的薄委托（行为逐字一致，仅返回值取 `.names`）。
+ */
+export function parseCrtShNamesDetailed(
+  data: unknown,
+  domain: string,
+  limit: number,
+): { names: string[]; stats: TraceStats } {
   const seen = new Set<string>()
-  if (!Array.isArray(data)) return []
+  const reasons: Record<string, number> = {}
+  const drop = (why: string) => { reasons[why] = (reasons[why] ?? 0) + 1 }
+  let raw = 0
+  if (!Array.isArray(data)) return { names: [], stats: { raw: 0, kept: 0, dropped: 0 } }
   for (const row of data) {
     for (const name of String((row as { name_value?: unknown })?.name_value ?? '').split('\n')) {
-      const n = name.trim().toLowerCase().replace(/\*\./, '')
-      if (n.endsWith(`.${domain}`) && n.length < 100) seen.add(n)
+      const trimmed = name.trim()
+      if (trimmed === '') continue
+      raw++
+      const n = trimmed.toLowerCase().replace(/\*\./, '')
+      if (!n.endsWith(`.${domain}`)) drop('not-subdomain')
+      else if (n.length >= 100) drop('too-long')
+      else if (seen.has(n)) drop('duplicate')
+      else seen.add(n)
     }
   }
-  return [...seen].sort().slice(0, limit)
+  const names = [...seen].sort()
+  const kept = names.slice(0, limit)
+  if (names.length > kept.length) reasons['over-limit'] = names.length - kept.length
+  return {
+    names: kept,
+    stats: {
+      raw,
+      kept: kept.length,
+      dropped: raw - kept.length,
+      ...(Object.keys(reasons).length > 0 ? { reasons } : {}),
+    },
+  }
 }
 
 // ═══════════════ CVE ═══════════════

@@ -8,6 +8,7 @@ import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { enumSubdomains, dirBrute, crawlLinks } from './enum.js'
 import { techFingerprint, grabBanner, checkSecurityHeaders, probeSensitivePaths, matchCve } from './finger.js'
+import { clip, classifyFailure, hitsOf, redTrace, redTraceBoot, redactTarget, traceEnabled } from './trace.js'
 
 export const name = 'dsh-red-team'
 export const inject = ['tools'] as const
@@ -15,12 +16,48 @@ export const inject = ['tools'] as const
 export interface Config { enabled: boolean }
 export const Config = z.object({ enabled: z.boolean().default(true) })
 
+/** 注册的工具名清单（boot 行自报工具面，便于判「线上挂的是哪几个」）。 */
+const TOOL_NAMES = [
+  'red_subdomain_enum', 'red_dir_brute', 'red_crawl_links', 'red_tech_fingerprint',
+  'red_banner_grab', 'red_security_headers', 'red_sensitive_paths', 'red_cve_match',
+]
+
 export function apply(ctx: Context, config: Config): void {
   const logger = ctx.logger('red-team')
   const reg = (tool: any) => ctx.tools.register(defineTool(tool as any))
-  const safe = async <T>(fn: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; error: string }> => {
-    try { return { ok: true, value: await fn() } }
-    catch (e: any) { return { ok: false, error: String(e?.message ?? e) } }
+  redTraceBoot({ enabled: config.enabled, tools: TOOL_NAMES })
+  /**
+   * 扫描收口（**唯一落笔点**，S4 证据层）：包住「打网络 → 解析 → 过滤」内层函数，
+   * 落 `scan/start` → `scan/end`|`scan/error` 两行（工具名/目标/命中数/过滤依据/耗时/失败分类）。
+   * 返回语义与原先完全一致（成功 `{ok:true,value}` / 失败 `{ok:false,error}`）——
+   * 观测失败只影响轨迹（`redTrace` 吞错返回 bool），绝不影响工具结果。
+   */
+  const safe = async <T>(tool: string, target: string, fn: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; error: string }> => {
+    const startedAtMs = Date.now()
+    const traced = traceEnabled()
+    const safeTarget = traced ? redactTarget(target) : ''
+    if (traced) redTrace({ phase: 'scan/start', tool, target: safeTarget, durationMs: 0 })
+    try {
+      const value = await fn()
+      if (traced) {
+        redTrace({
+          phase: 'scan/end', tool, target: safeTarget,
+          durationMs: Math.max(0, Date.now() - startedAtMs), ...hitsOf(value),
+        })
+      }
+      return { ok: true, value }
+    }
+    catch (e: any) {
+      const text = String(e?.message ?? e)
+      if (traced) {
+        redTrace({
+          phase: 'scan/error', tool, target: safeTarget,
+          durationMs: Math.max(0, Date.now() - startedAtMs),
+          failure: classifyFailure(text), error: clip(text, 200),
+        })
+      }
+      return { ok: false, error: text }
+    }
   }
   const baseProps: Record<string, any> = {
     ok: { type: 'boolean', required: true }, error: { type: 'string' }, note: { type: 'string' },
@@ -48,9 +85,9 @@ export function apply(ctx: Context, config: Config): void {
     async execute(args: any) {
       const d = String(args.domain ?? '').trim().toLowerCase()
       if (!d || !/^[a-z0-9.-]+$/.test(d)) return { ok: false, error: 'domain 格式无效' }
-      const r = await safe(() => enumSubdomains(d, Number(args.limit ?? 30)))
+      const r = await safe('red_subdomain_enum', d, () => enumSubdomains(d, Number(args.limit ?? 30)))
       if (!r.ok) return { ok: false, error: r.error }
-      return { ok: true, domain: d, results: r.value.map((sub) => ({ sub })) }
+      return { ok: true, domain: d, results: r.value.names.map((sub) => ({ sub })) }
     },
   })
 
@@ -78,9 +115,9 @@ export function apply(ctx: Context, config: Config): void {
     async execute(args: any) {
       const url = String(args.url ?? '')
       if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'url 必须是 http(s):// 开头' }
-      const r = await safe(() => dirBrute(url, args.extra, Number(args.timeout ?? 8000)))
+      const r = await safe('red_dir_brute', url, () => dirBrute(url, args.extra, Number(args.timeout ?? 8000)))
       if (!r.ok) return { ok: false, error: r.error }
-      return { ok: true, results: r.value }
+      return { ok: true, results: r.value.results }
     },
   })
 
@@ -107,7 +144,7 @@ export function apply(ctx: Context, config: Config): void {
     async execute(args: any) {
       const url = String(args.url ?? '')
       if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'url 必须是 http(s):// 开头' }
-      const r = await safe(() => crawlLinks(url, Number(args.maxLinks ?? 50)))
+      const r = await safe('red_crawl_links', url, () => crawlLinks(url, Number(args.maxLinks ?? 50)))
       if (!r.ok) return { ok: false, error: r.error }
       return { ok: true, page: r.value.page, links: r.value.links }
     },
@@ -136,7 +173,7 @@ export function apply(ctx: Context, config: Config): void {
     async execute(args: any) {
       const url = String(args.url ?? '')
       if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'url 必须是 http(s):// 开头' }
-      const r = await safe(() => techFingerprint(url))
+      const r = await safe('red_tech_fingerprint', url, () => techFingerprint(url))
       if (!r.ok) return { ok: false, error: r.error }
       return { ok: true, fp: r.value }
     },
@@ -165,7 +202,7 @@ export function apply(ctx: Context, config: Config): void {
       const port = Number(args.port)
       if (!host) return { ok: false, error: 'host 必填' }
       if (!port || port < 1 || port > 65535) return { ok: false, error: 'port 无效' }
-      const r = await safe(() => grabBanner(host, port))
+      const r = await safe('red_banner_grab', `${host}:${String(port)}`, () => grabBanner(host, port))
       if (!r.ok) return { ok: false, error: `${host}:${port} banner 抓取失败（可能端口关闭或无 banner）` }
       return { ok: true, host, port, banner: r.value }
     },
@@ -194,7 +231,7 @@ export function apply(ctx: Context, config: Config): void {
     async execute(args: any) {
       const url = String(args.url ?? '')
       if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'url 必须是 http(s):// 开头' }
-      const r = await safe(() => checkSecurityHeaders(url))
+      const r = await safe('red_security_headers', url, () => checkSecurityHeaders(url))
       if (!r.ok) return { ok: false, error: r.error }
       return { ok: true, result: r.value }
     },
@@ -220,7 +257,7 @@ export function apply(ctx: Context, config: Config): void {
     async execute(args: any) {
       const url = String(args.url ?? '')
       if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'url 必须是 http(s):// 开头' }
-      const r = await safe(() => probeSensitivePaths(url))
+      const r = await safe('red_sensitive_paths', url, () => probeSensitivePaths(url))
       if (!r.ok) return { ok: false, error: r.error }
       return { ok: true, results: r.value }
     },
@@ -248,7 +285,9 @@ export function apply(ctx: Context, config: Config): void {
       },
     },
     async execute(args: any) {
-      const r = await safe(() => matchCve(String(args.software), String(args.version ?? ''), Number(args.limit ?? 8)))
+      const software = String(args.software)
+      const version = String(args.version ?? '')
+      const r = await safe('red_cve_match', `${software} ${version}`.trim(), () => matchCve(software, version, Number(args.limit ?? 8)))
       if (!r.ok) return { ok: false, error: r.error }
       return { ok: true, results: r.value }
     },

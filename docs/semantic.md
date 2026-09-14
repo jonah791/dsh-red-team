@@ -55,7 +55,8 @@ cordis 组合(.dsh/profiles/web/cordis.patch.yml)
 ## 4 · 契约
 
 ### 4.1 数据结构与落盘
-- **无落盘、无缓存、无凭据**：本插件不读 `config` 之外的任何外部状态（`Config` 只有 `enabled: boolean`，默认 `true`）。
+- **无缓存、无凭据**：本插件不读 `config` 之外的任何外部状态（`Config` 只有 `enabled: boolean`，默认 `true`）。
+- **唯一的落盘写入 = 扫描轨迹**（2026-09-14 S4 证据层，见 §4.4）：`<DSH_HOME>/redteam-trace.jsonl`，只记**目标（脱敏后）与计数**，不记响应正文；插件自身无其它持久化、无状态文件、无凭据。
 - **出网端点（全部公开、无 key）**：`crt.sh/?q=%25.<domain>&output=json`、NVD `services.nvd.nist.gov/rest/json/cves/2.0`、目标站本身（`<base>/<path>`）；**无外部进程**（banner 走 `node:net` TCP，不调 nmap/nc）。
 - **失败面**：读失败/超时 → `dirBrute`/`probeSensitivePaths` **静默跳过该条**（记入「未发现」）；`crt.sh` 失败 → 抛错（重试 3 次、退避 1.5s/3s/4.5s 后仍失败）；NVD 失败 → 抛 `NVD API HTTP <status>`。**注意**：「跳过」与「不存在」在输出上不可区分（见 §10 U2）。
 
@@ -81,8 +82,44 @@ cordis 组合(.dsh/profiles/web/cordis.patch.yml)
 | 我（模型/会话） | 8 个 `execute(args)`（`red_subdomain_enum` … `red_cve_match`），异常统一经 `src/index.ts:safe()` 收口 | 每次工具调用 |
 | 子域枚举 | `src/index.ts:48` → `src/enum.ts:enumSubdomains(domain, limit)`（`crt.sh` 直 fetch + AbortSignal 20s + 3 次退避） | `red_subdomain_enum` |
 | 目录枚举 | `src/index.ts:78` → `src/enum.ts:dirBrute(url, extra, timeout)`（并发 10、`redirect:'manual'`、UA `Mozilla/5.0 (Windows NT 10.0; Win64; x64)`） | `red_dir_brute` |
-| 链接爬取 | `src/index.ts:107` → `src/enum.ts:crawlLinks(url, maxLinks)`（`href`/`src`/`action`，同源过滤 `u.startsWith(base.origin)`） | `red_crawl_links` |
+| 链接爬取 | `src/index.ts:107` → `src/enum.ts:crawlLinks(url, maxLinks)`（`href`/`src`/`action`，同源过滤按 **`URL.origin` 精确比较**——2026-09-14 修复：旧实现用 `href.startsWith(base.origin)` 前缀比较，会把异源当同源） | `red_crawl_links` |
 | 指纹/探测 | `src/index.ts:136/163/194/220/250` → `finger.ts:techFingerprint / grabBanner / checkSecurityHeaders / probeSensitivePaths / matchCve` | 对应 5 个工具 |
+
+### 4.4 观测轨迹契约（S4 证据层 · 2026-09-14）
+
+**落盘路径（单一真源）**：`<DSH_HOME>/redteam-trace.jsonl`——`DSH_HOME` 由 `src/trace.ts:resolveHome()`（`DSH_HOME` 环境变量 → 回退 `<homedir>/.dsh`）解析，`redTracePath(home)` 是唯一文件名来源；本机解析为 `E:\alice\.dsh\redteam-trace.jsonl`。一行一阶段（单行 JSON，可 `tail`/`grep`），追加写，无轮转。开关 `DSH_REDTEAM_TRACE=0`（缺省开启）。
+
+**阶段枚举**：`boot`（`apply` 时一行，自报 `enabled` + 8 个工具名）｜`scan/start`（调用前）｜`scan/end`（成功收尾）｜`scan/error`（内层函数抛错）。
+
+**行 schema**（键序固定，可选字段按序前插）：
+
+| 字段 | 语义 | 五问 |
+|------|------|------|
+| `atMs` / `pid` / `build` | 写入时刻 / 进程 pid / `<version>@<lib/trace.js mtime ms>` | Q1 |
+| `tool` / `target` | 工具名（`red_crawl_links` …；boot 行为 `apply`）/ **脱敏后**目标 | Q2 |
+| `phase` / `failure?` / `error?` | 阶段枚举 / 失败分类（`http-4xx`\|`http-5xx`\|`dns`\|`refused`\|`timeout`\|`network`\|`parse`\|`abort`\|`unknown`）/ 原文裁剪 200 字符 | Q3 |
+| `raw?` / `hits?` / `stats?` | **过滤前原始条数** / **过滤后条数** / `{raw,kept,dropped,reasons}`——`reasons` 是**可 grep 的过滤依据** | Q4 |
+| `textChars?` | 文本型结果长度（banner 字符数；与「命中条数」语义不同，单列不混用） | Q4 |
+| `durationMs` | 每次工具调用实耗（`scan/start` = 0） | Q5 |
+| `cfg?` | 仅 `boot`：`{enabled, tools[]}` | Q1 |
+
+**过滤依据（`stats.reasons` 键枚举）**：链接——`scheme`（`javascript:`/`#`/`data:`）｜`off-origin`（异源，含旧前缀比较会误收的两类：异端口 / `.evil.com` 后缀域）｜`duplicate`｜`invalid-url`｜`over-limit`；子域——`not-subdomain`｜`too-long`（≥100）｜`duplicate`｜`over-limit`；目录枚举——`not-found-or-error`；安全头——`missing`（= missing 头数，`raw` = present+missing = 7）。
+
+**隐私不变量（MUST）**：`target` 经 `redactTarget`（URL userinfo → `scheme://user:<redacted>@`、键名像凭据的 query 值 → `<redacted>`、主目录前缀 → `<home>`）；**响应正文/banner 正文从不落盘**（可能含他人数据与凭据），只落长度。
+
+**观测不反噬主流程（MUST）**：全部落盘 IO 吞错并返回 `bool`；`safe()` 的返回语义（`{ok:true,value}`/`{ok:false,error}`）与异常分类**不受轨迹影响**（含「`DSH_HOME` 不可写」退化路径，见 A19）。
+
+**调用点清单（MUST）**：
+
+| 调用点（文件:符号） | 阶段 | 内容 |
+|---|---|---|
+| `src/index.ts:apply` → `redTraceBoot({enabled, tools: TOOL_NAMES})` | `boot` | 生效面自报（一次装载一行） |
+| `src/index.ts:safe`（**唯一落笔收口**，被 8 个工具的 `execute` 各调一次） | `scan/start` / `scan/end` / `scan/error` | 三阶段 + `hitsOf()` 抽出的计数/统计 |
+| `src/trace.ts:hitsOf` ← `safe` | — | 从内层返回值抽 `raw/hits/stats/textChars`（**形状不认识就返回空，不猜**） |
+| `src/enum.ts:crawlLinks` → `pure.extractLinksDetailed` | — | 带出链接过滤依据（`stats`） |
+| `src/enum.ts:enumSubdomains` → `pure.parseCrtShNamesDetailed` | — | 带出子域清洗依据（`stats`） |
+| `src/enum.ts:dirBrute` | — | 带出 `raw = 探测路径数` / `kept = 非 404 命中数` |
+| `src/pure.ts:extractLinks` / `parseCrtShNames` | — | 原 API 保留，是 `*Detailed` 的薄委托（**零漂移**：机械核对 57 组输入 0 差异） |
 
 ## 5 · 边界与信任
 
@@ -118,16 +155,22 @@ cordis 组合(.dsh/profiles/web/cordis.patch.yml)
 | A13 | 脏数据保守返回 | 非数组/缺 `name_value`/空白行/超长名（≥100）→ 安全跳过；NVD 空响应/缺 metrics → `cvss:null, severity:'UNKNOWN'` 不抛错 | ✅ 2026-09-14 |
 | A14 | **同源过滤名副其实**（真缺陷修复） | 修复前 `extractLinks` 用 `href.startsWith(origin)` ⇒ `https://a.com:8443/x` 与 `https://a.com.evil.com/x` 被误判同源；修复后按 `URL.origin` 精确比较 | ✅ 2026-09-14 |
 | A15 | crt.sh 名单清洗语义（apex 不算子域） | `*.Example.com` 去 `*.` 后是 apex ⇒ 被丢弃；`endsWith('.example.com')` 带点判定 | ✅ 2026-09-14 |
+| A16 | **过滤依据可查**（§4.4 核心） | `extractLinksDetailed(DEFECT_HTML,'http://a.com/',50).stats` → `{raw:9,kept:2,dropped:7,reasons:{scheme:3,'off-origin':2,duplicate:1,'invalid-url':1}}`（异端口 + `.evil.com` 两类旧误收样本都在 `off-origin` 里现形） | ✅ 2026-09-14 |
+| A17 | 扫描轨迹落盘且五问可答 | 一次 `red_crawl_links` 后 `tail -3 "$DSH_HOME/redteam-trace.jsonl"` → `boot` + `scan/start` + `scan/end`（含 `tool`/`target`/`raw`/`hits`/`stats`/`durationMs`） | ✅ 单测级已实测（接线用例）；**线上待验收**（部署后 tail 真实文件） |
+| A18 | 失败分类可 grep（Q3） | 网络失败 → `scan/error` 行 `failure: 'dns'`（`ENOTFOUND` 样本；分类表见 §4.4） | ✅ 2026-09-14 |
+| A19 | **观测不反噬**（含接线级尸体测试） | `DSH_HOME` 父路径是普通文件 → `redTrace` 返回 `false` 且不抛；`apply` + 工具调用照常返回 `{ok:true,links:[…]}` | ✅ 2026-09-14 |
+| A20 | **隐私红线** | 目标 `https://admin:hunter2@a.com/x?token=s3cr3t&access_key=AKIA…&page=2` → 落盘行搜不到任一凭据串且含 `<redacted>`；`page=2` 保留可诊断 | ✅ 2026-09-14 |
+| A21 | **搬家零漂移（机械核对）** | HEAD 版 `pure.ts`（node 类型剥离直跑）与 `lib/pure.js` 在 **57 组输入**（5 组 HTML × 4 limit + 9 组脏名单 × 3 limit + 6 个未动函数对照）上序列化输出**逐字相同** → `对比次数=57 不等价=0` | ✅ 2026-09-14 |
 
-**生效判据**：① `pnpm build`（`tsc -p tsconfig.json`）后 `lib/*.js` mtime 必须晚于对应 `src/*.ts`；② web 进程启动时间必须晚于 `lib/index.js` mtime（旧实例跑旧代码 = 未生效）；③ 行为判据：`red_*` 出现在工具面且启动日志打印「8 工具」。
-**回退**：① 源码级——`git -C self-plugins/dsh-red-team revert <commit>`（当前 HEAD `d5efd7f`）后重新 build + `preflight_check` + `daemon_restart`；② 配置级——`plugin_stop dsh-red-team` 或从 `cordis.patch.yml` 移除 `agent-red-team` 行 → 哨兵重启（本插件无状态，停用即完全退出，无残留）；③ 应急——把 `Config.enabled` 置 `false`（工具仍注册，仅日志分支变化，**不作为真正的停用手段**）。
+**生效判据**：① `pnpm build`（`tsc -p tsconfig.json`）后 `lib/*.js` mtime 必须晚于对应 `src/*.ts`；② web 进程启动时间必须晚于 `lib/index.js` mtime（旧实例跑旧代码 = 未生效）；③ 行为判据：`red_*` 出现在工具面且启动日志打印「8 工具」；④ **证据层判据（2026-09-14 新增）**：任一 `red_*` 调用后 `tail -3 "$DSH_HOME/redteam-trace.jsonl"` 出现该次调用的 `scan/start`+`scan/end`（或 `scan/error`），且 `build` 的 mtime 段 == `stat -c %Y lib/trace.js`×1000。
+**回退**：① 源码级——`git -C self-plugins/dsh-red-team revert <commit>`（当前 HEAD `d5efd7f`）后重新 build + `preflight_check` + `daemon_restart`；② 配置级——`plugin_stop dsh-red-team` 或从 `cordis.patch.yml` 移除 `agent-red-team` 行 → 哨兵重启（本插件无状态，停用即完全退出，无残留；轨迹文件保留，删之即净）；③ 应急——把 `Config.enabled` 置 `false`（工具仍注册，仅日志分支变化，**不作为真正的停用手段**）；④ 只关证据层——`DSH_REDTEAM_TRACE=0`（进程级环境变量，不触业务代码）。
 
 ## 8 · 与实现的关系
 
-- **主实现与模块职责**：`src/index.ts`（装配 + 8 工具 + 内联 `render`）；`src/pure.ts`（**纯层，零 IO**：`FRAMEWORK_MARKS`/`matchFrameworks`、`SEC_HEADERS`/`splitSecurityHeaders`、`SENSITIVE_PATHS`/`classifySensitivePath`、`DIR_DICT`/`buildDirPaths`/`isInterestingStatus`、`extractTitle`/`extractLinks`、`parseCrtShNames`、`mapCves`——2026-09-14 从 enum/finger 抽出，仅搬家）；`src/enum.ts` = 子域枚举（crt.sh）/目录枚举（63 条字典、并发 10）/链接爬取（同源去重）；`src/finger.ts` = 技术栈指纹（19 特征）/banner（TCP + `HEAD / HTTP/1.0` 探测串）/安全头（7 项）/敏感路径（17 条）/CVE（NVD 2.0）。
-- **测试**：`tests/pure.test.mjs`（20 用例，离线跑 `lib/` 产物，**不对任何目标发起请求**）。
+- **主实现与模块职责**：`src/index.ts`（装配 + 8 工具 + 内联 `render` + **`safe()` 观测收口**）；`src/pure.ts`（**纯层，零 IO**：`FRAMEWORK_MARKS`/`matchFrameworks`、`SEC_HEADERS`/`splitSecurityHeaders`、`SENSITIVE_PATHS`/`classifySensitivePath`、`DIR_DICT`/`buildDirPaths`/`isInterestingStatus`、`extractTitle`/`extractLinks`/`extractLinksDetailed`、`parseCrtShNames`/`parseCrtShNamesDetailed`、`mapCves`——2026-09-14 从 enum/finger 抽出，仅搬家；`*Detailed` 变体是同日新增的**统计出口**，原函数为薄委托）；`src/enum.ts` = 子域枚举（crt.sh）/目录枚举（63 条字典、并发 10）/链接爬取（同源去重）；`src/finger.ts` = 技术栈指纹（19 特征）/banner（TCP + `HEAD / HTTP/1.0` 探测串）/安全头（7 项）/敏感路径（17 条）/CVE（NVD 2.0）；`src/trace.ts` = **观测层纯函数 + 薄 IO**（2026-09-14 新增：`resolveHome`/`redTracePath`/`selfBuild`/`redactTarget`/`redactHome`/`classifyFailure`/`clip`/`asTraceStats`/`hitsOf`/`serializeTraceEntry`/`parseTraceEntries`/`readTraceEntries`/`appendTraceEntry`/`redTrace`/`redTraceBoot`/`traceEnabled`）。
+- **测试**：`tests/pure.test.mjs`（20 用例）、`tests/trace.test.mjs`（**23 用例**：脱敏/分类/命中抽取/过滤依据/序列化/落盘/尸体测试/隐私尸体测试/**接线测试**——真 `apply` + 假 ctx + fetch 桩，零真实目标）；`npm test` → **43 pass / 0 fail**（2026-09-14）。
 - **同语义副本**：无（无跨仓平行语义）。
-- **未实现/未验证**：~~**本仓库无 `scripts/` 与 `tests/`**——§7 除 A1/A10 外均为源码推证，**无自动化回归**~~ **已补（2026-09-14）**：判定层已可离线回归（A11–A15）；A2–A9 属**真实目标交互**，仍需在授权靶场验收；`red_dir_brute` 的 `size` 取自 `content-length` 响应头，无该头（分块传输）时恒显示 `0 B`（语义上「大小未知」被渲染成「0」）。
+- **未实现/未验证**：~~**本仓库无 `scripts/` 与 `tests/`**——§7 除 A1/A10 外均为源码推证，**无自动化回归**~~ **已补（2026-09-14）**：判定层已可离线回归（A11–A15）；**观测层已可离线回归（A16–A21）**；A2–A9 属**真实目标交互**，仍需在授权靶场验收；`red_dir_brute` 的 `size` 取自 `content-length` 响应头，无该头（分块传输）时恒显示 `0 B`（语义上「大小未知」被渲染成「0」）。
 
 ## 9 · 实践修订记录
 
@@ -144,6 +187,15 @@ cordis 组合(.dsh/profiles/web/cordis.patch.yml)
   - 语义**被修正（预期写错，不是代码错）**：`parseCrtShNames` 的 `*.Example.com` 去 `*.` 后得到 **apex**，而判定是 `endsWith('.example.com')`（带点）⇒ apex 不入列。按真实语义（子域枚举不该含 apex）改写测试预期并加注释。
   - 教训：**「A 与 B 同源」这类断言必须点名比较方式**——写「同源过滤」四个字时，实现在做前缀匹配，两处语义差了一个 `:8443` 和一个 `.evil.com`；判定函数的注释必须写清比较算子，而不是写结论词。
 
+### 2026-09-14 可维护性补课（批次 S4-C）：扫描轨迹证据层 + 23 测试
+
+- 语义**被补充**：新增 §4.4「观测轨迹契约」——落盘路径 `<DSH_HOME>/redteam-trace.jsonl`、阶段枚举 `boot`/`scan/start`/`scan/end`/`scan/error`、行 schema、**过滤依据键枚举**、隐私不变量、观测不反噬保证、**调用点清单**（`apply` 的 boot + `safe()` 唯一收口 + 三个统计出口 + 两个薄委托）。
+- 语义**被修正（原缺陷面从「已修复」升级为「可观测」）**：`extractLinks` 的同源前缀缺陷修好后，外部只能看到「少了几条链接」，看不到**为什么少**。现在 `stats.reasons` 把 `off-origin` 单列——旧缺陷的两类样本（异端口 `https://a.com:8443/x`、后缀域 `https://a.com.evil.com/x`）若再次被误收，`off-origin` 计数会立刻掉下来（A16 即为该回归夹具）。
+- 语义**被修正（文档漂移，D7）**：§4.3 仍写「同源过滤 `u.startsWith(base.origin)`」——这是**修复前的实现**，已改为「按 `URL.origin` 精确比较」。文档比实现旧一天，正是 D3 类漂移。
+- 语义**被修正（§4.1 的「无落盘」不再成立）**：本插件现在有且只有一个落盘写入（轨迹），已改写该条并按「只记目标与计数、不记正文」划清隐私边界。
+- 语义**被补充（零漂移的机械证据）**：`extractLinks`/`parseCrtShNames` 改名逻辑搬进 `*Detailed` 后，原名函数成为薄委托；用 **HEAD 版 `pure.ts`（node 类型剥离直跑）与 `lib/pure.js` 在同一批输入上比对序列化输出**——57 组输入 0 差异（A21）。这比「人眼 diff」强：比较的是**运行结果**，不是文本。
+- 教训：**过滤函数的返回值里没有「丢弃」这一半事实**——一个只返回 `kept` 的过滤函数，在本插件里等于把「误收/误丢」都藏进了结果数量。观测层要落的是**两侧**（`raw` 与 `kept`）与**依据**（`reasons`）。
+
 ## 10 · 未决问题
 
 - **U1 README 计数漂移**：README「70+ 字典 / 20 框架特征」vs 源码 63 / 19。倾向：改 README 为 63/19（**需主人裁定**：README 属交付物，本任务禁改源码/README）。
@@ -153,3 +205,6 @@ cordis 组合(.dsh/profiles/web/cordis.patch.yml)
   → **已闭环（2026-09-14）**：`src/pure.ts` + `tests/pure.test.mjs`（20 用例）；A11–A15 全绿。「输入校验」部分在 `index.ts` 的内联 `render`/参数校验里，仍需后续抽离（见 U6）。
 - **U6 `index.ts` 的参数校验仍不可测**（本次新增登记）：8 个工具的入参校验（host/url/word 格式、必填项）写在 `execute` 里，属可抽纯函数的部分。倾向：抽 `src/validate.ts` 并在 offline 测试里断言「非法 host / 空 wordlist / 非 http URL」被拒；优先级低于真实目标验收。
 - **U5 授权校验缺位**：本插件无目标白名单（能力 ≠ 沙箱）。倾向：**不加**技术门禁（会被绕过，属伪安全），改为文档+调用者硬约束（本文 §5）；若主人要求，可加「目标必须在 `config.allowHosts` 内」的**显式**白名单开关（默认关闭）。
+- **U7 轨迹文件无轮转**（2026-09-14 S4-C 新增）：`<DSH_HOME>/redteam-trace.jsonl` 追加写、无上限。粗算每次调用 2 行 × ~350B，8 工具高频扫段会累积。倾向：先观察（与 `preflight-trace.jsonl` 等现状一致），超 ~10MB 再引入有界裁剪。
+- **U8 `dirBrute` 的失败态仍与「不存在」合并**（U2 的观测侧进展）：`stats.reasons['not-found-or-error']` 记的是**合并计数**，仍分不出 404 与网络错误。倾向：把 `worker` 的 `catch` 分支计数单列（`network-error`），这需要动 IO 层代码（本次只加观测、不改行为，故未做）。
+- **U9 线上轨迹验收未做**（2026-09-14 S4-C）：A17 的「线上」一半要等部署 + 重启后 `tail` 真实文件才能标 ✅。本批次不部署（派发纪律），显式挂起。
