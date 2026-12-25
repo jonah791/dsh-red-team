@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/jonah791/dsh-red-team"><img src="https://img.shields.io/badge/version-0.1.1-blue" alt="version"></a>
-  <img src="https://img.shields.io/badge/License-MIT-green" alt="license">
+  <img src="https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-orange" alt="license">
   <img src="https://img.shields.io/badge/TypeScript-3178C6" alt="TypeScript">
   <img src="https://img.shields.io/badge/tests-43%20passed-brightgreen" alt="tests">
 </p>
@@ -157,7 +157,7 @@ npm test        # = node --test "tests/*.test.mjs"（跑 lib/ 产物，与运行
 
 ## License
 
-MIT © jonah791
+PolyForm Noncommercial License 1.0.0 © jonah791
 
 ---
 
